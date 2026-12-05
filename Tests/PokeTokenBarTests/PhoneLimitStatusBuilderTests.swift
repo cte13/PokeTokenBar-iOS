@@ -54,7 +54,7 @@ final class PhoneLimitStatusBuilderTests: XCTestCase {
     func testCodexAndGoLabelsCarryProviderPrefix() {
         let codex = try! JSONDecoder().decode(CodexRateLimitStatus.self, from: Data(
             #"{"rateLimits":{"primary":{"usedPercent":61,"windowDurationMins":300},"secondary":{"usedPercent":40,"windowDurationMins":10080}}}"#.utf8))
-        let go = try! JSONDecoder().decode(OpenCodeGoLimitStatus.self, from: Data(
+        let go = try! JSONDecoder().decode(OpenCodeGoRateLimitStatus.self, from: Data(
             #"{"usage":{"rolling":{"status":"ok","percent":92},"weekly":{"status":"ok","percent":74},"monthly":{"status":"ok","percent":38}}}"#.utf8))
         let status = AppDelegate.phoneLimitStatus(limits: nil, codex: codex, opencodeGo: go, l: L(.en))
         XCTAssertEqual(status.codexPrimary?.label, "Codex 5h")

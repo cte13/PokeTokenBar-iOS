@@ -45,7 +45,7 @@ private struct NoClaudeLimits: ClaudeLimitsProviding {
     func fetch(allowKeychainPrompt: Bool) async throws -> LimitStatus { throw LimitsError.keychainInteractionNotAllowed }
 }
 private struct NoCodexLimits: CodexLimitsProviding { func fetch() async throws -> CodexRateLimitStatus? { nil } }
-private struct NoOpenCodeGoLimits: OpenCodeGoLimitsProviding { func fetch() async throws -> OpenCodeGoLimitStatus? { nil } }
+private struct NoOpenCodeGoLimits: OpenCodeGoLimitsProviding { func fetch() async throws -> OpenCodeGoRateLimitStatus? { nil } }
 private struct NoAntigravityLimits: AntigravityLimitsProviding {
     func fetch(allowKeychainPrompt: Bool) async throws -> AntigravityRateLimitStatus { throw LimitsError.keychainInteractionNotAllowed }
 }
@@ -394,11 +394,10 @@ final class UsageStoreCloudSessionTests: XCTestCase {
             claudeLimitsProvider: NoClaudeLimits(),
             pullCloudSessions: { false },
             publishPhoneLedger: { sources in await published.append(sources.map(\.provider.id)) },
-            codexLimitsProvider: NoCodexLimits(),
-            opencodeGoLimitsProvider: NoOpenCodeGoLimits(), antigravityLimitsProvider: NoAntigravityLimits(),
-            cursorLimitsProvider: NoCursorLimits(), statusProvider: NoStatuses(),
+            codexLimitsProvider: NoCodexLimits(), antigravityLimitsProvider: NoAntigravityLimits(),
+            cursorLimitsProvider: NoCursorLimits(), openCodeGoLimitsProvider: NoOpenCodeGoLimits(), statusProvider: NoStatuses(),
             autoRefresh: false, defaults: defaults)
-        store.setProvider("gamma", visible: false)
+        store.setProviderEnabled("gamma", false)
         await store.refresh()
         try await waitUntil { await published.values.last == ["alpha"] }
     }
@@ -415,9 +414,8 @@ final class UsageStoreCloudSessionTests: XCTestCase {
                 return await pulls.values.count == 1
             },
             publishPhoneLedger: { _ in },
-            codexLimitsProvider: NoCodexLimits(),
-            opencodeGoLimitsProvider: NoOpenCodeGoLimits(), antigravityLimitsProvider: NoAntigravityLimits(),
-            cursorLimitsProvider: NoCursorLimits(), statusProvider: NoStatuses(),
+            codexLimitsProvider: NoCodexLimits(), antigravityLimitsProvider: NoAntigravityLimits(),
+            cursorLimitsProvider: NoCursorLimits(), openCodeGoLimitsProvider: NoOpenCodeGoLimits(), statusProvider: NoStatuses(),
             autoRefresh: false, defaults: defaults)
         await store.refresh()
         try await waitUntil { await pulls.values.count == 2 }
@@ -442,9 +440,8 @@ final class UsageStoreCloudSessionTests: XCTestCase {
                 await shared.append(key)
                 return true
             },
-            codexLimitsProvider: NoCodexLimits(),
-            opencodeGoLimitsProvider: NoOpenCodeGoLimits(), antigravityLimitsProvider: NoAntigravityLimits(),
-            cursorLimitsProvider: NoCursorLimits(), statusProvider: NoStatuses(),
+            codexLimitsProvider: NoCodexLimits(), antigravityLimitsProvider: NoAntigravityLimits(),
+            cursorLimitsProvider: NoCursorLimits(), openCodeGoLimitsProvider: NoOpenCodeGoLimits(), statusProvider: NoStatuses(),
             sessionKeys: keys, autoRefresh: false, defaults: defaults)
 
         await store.refresh()   // no key on this Mac: an earlier share is cleaned up once

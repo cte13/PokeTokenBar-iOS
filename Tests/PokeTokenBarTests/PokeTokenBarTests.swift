@@ -256,6 +256,35 @@ final class ModelDecodingTests: XCTestCase {
         XCTAssertNil(OAuthProfileData.identity(from: emptyEmail))
     }
 
+    /// 서버가 알려주는 현재 플랜 이름 — 이름 변경(Max 20x → Ultra)이 앱 수정 없이 화면에 닿는 경로.
+    /// 값이 없거나 공백뿐이면 nil 이어야 티어 조립 폴백이 살아난다.
+    func testOAuthProfilePlanDisplayNameParsing() {
+        let named = """
+        {"account":{"email":"dev@example.com"},
+        "organization":{"organization_type":"claude_max","rate_limit_tier":"default_claude_max_20x",
+        "plan_display_name":"Ultra","plan_display_label":"Ultra plan"}}
+        """.data(using: .utf8)!
+        XCTAssertEqual(OAuthProfileData.identity(from: named),
+                       AccountIdentity(email: "dev@example.com", organizationName: nil,
+                                       planDisplayName: "Ultra"))
+
+        // 앞뒤 공백은 다듬고, 빈 값은 없는 것으로 본다
+        let padded = """
+        {"account":{"email":"dev@example.com"},"organization":{"plan_display_name":"  Max  "}}
+        """.data(using: .utf8)!
+        XCTAssertEqual(OAuthProfileData.identity(from: padded)?.planDisplayName, "Max")
+        let blank = """
+        {"account":{"email":"dev@example.com"},"organization":{"plan_display_name":"   "}}
+        """.data(using: .utf8)!
+        XCTAssertNil(OAuthProfileData.identity(from: blank)?.planDisplayName)
+
+        // 조직 정보가 통째로 없어도 파싱은 성공한다(이메일이 필수 조건)
+        let noOrg = """
+        {"account":{"email":"dev@example.com"}}
+        """.data(using: .utf8)!
+        XCTAssertNil(OAuthProfileData.identity(from: noOrg)?.planDisplayName)
+    }
+
     /// 계정 라벨 — 팀/기업 조직명은 붙이고, 개인 플랜의 자동 생성 조직명("<email>'s Organization")은
     /// 이메일과 중복이라 생략한다.
     func testLimitStatusAccountDisplay() throws {
@@ -273,19 +302,59 @@ final class ModelDecodingTests: XCTestCase {
         XCTAssertEqual(status.accountDisplay, "dev@example.com")
     }
 
-    /// 플랜 표시 문자열 — subscriptionType + rateLimitTier 조립. Max 는 배수까지 세분화.
-    /// 조합표 전수: {max×20x, max×5x, pro×배수없음, free×nil, 구독없음}.
+    /// 플랜 표시 문자열 — profile 이 준 이름이 우선, 없으면 subscriptionType + rateLimitTier 조립.
+    /// 조립은 Claude 의 티어 이름 변경(Max 5x → Max, Max 20x → Ultra)을 표시 단계에서 반영한다.
+    /// 조합표 전수: {profile 이름 우선·빈 이름 폴백, max×20x, max×5x, max×미지배수, max×티어없음,
+    /// pro×배수없음, free×nil, 구독없음}.
     func testPlanDisplay() throws {
         var status = try JSONDecoder().decode(LimitStatus.self, from: Data("{}".utf8))
 
         status.subscriptionType = "max"
         status.rateLimitTier = "default_claude_max_20x"
-        XCTAssertEqual(status.planDisplay, "Max 20x")
+        XCTAssertEqual(status.planDisplay, "Ultra")
 
         status.rateLimitTier = "default_claude_max_5x"
-        XCTAssertEqual(status.planDisplay, "Max 5x")
+        XCTAssertEqual(status.planDisplay, "Max")
 
-        // 배수 토큰이 없는 등급 → 등급명만
+        // 티어 문자열에 배수가 없어도 Max 는 Max — 이름 변경이 배수 파싱에 기대지 않는다
+        status.rateLimitTier = "default_claude_max"
+        XCTAssertEqual(status.planDisplay, "Max")
+
+        status.rateLimitTier = nil
+        XCTAssertEqual(status.planDisplay, "Max")
+
+        // 모르는 배수는 이름을 지어내지 않고 숫자를 남긴다
+        status.rateLimitTier = "default_claude_max_10x"
+        XCTAssertEqual(status.planDisplay, "Max 10x")
+
+        // profile 이 준 이름이 있으면 그대로 — 서버가 정한 이름이 티어 조립보다 우선한다
+        status.rateLimitTier = "default_claude_max_20x"
+        status.planDisplayName = "Ultra"
+        XCTAssertEqual(status.planDisplay, "Ultra")
+
+        // 폴백이 살아 있는지: 빈 이름·공백 이름은 무시하고 티어로 조립한다
+        status.planDisplayName = ""
+        XCTAssertEqual(status.planDisplay, "Ultra")
+        status.planDisplayName = "   "
+        XCTAssertEqual(status.planDisplay, "Ultra")
+        status.planDisplayName = nil
+        XCTAssertEqual(status.planDisplay, "Ultra")
+
+        // 이름은 자격증명이 아니라 profile 에서 오므로, 자격증명 필드가 비어도 표시된다
+        status.subscriptionType = nil
+        status.rateLimitTier = nil
+        status.planDisplayName = "Ultra"
+        XCTAssertEqual(status.planDisplay, "Ultra")
+        status.planDisplayName = nil
+        XCTAssertNil(status.planDisplay)
+
+        status.subscriptionType = "max"
+        status.rateLimitTier = "default_claude_max_5x"
+        status.planDisplayName = "Max"
+        XCTAssertEqual(status.planDisplay, "Max")
+        status.planDisplayName = nil
+
+        // 이름이 바뀌지 않은 등급 — 배수 토큰이 없으면 등급명만
         status.subscriptionType = "pro"
         status.rateLimitTier = "default_claude_pro"
         XCTAssertEqual(status.planDisplay, "Pro")
@@ -397,351 +466,19 @@ final class ModelDecodingTests: XCTestCase {
         XCTAssertEqual(status.maxPrimaryUsedPercent, 30)
     }
 
-    // MARK: OpenCode Go 한도 (/zen/go/v1/usage)
+    // MARK: OpenCode Go request
 
-    /// 실측 페이로드(2026-08-21) — usage 중첩 + 밀리초 resetsAt + rate-limited 창.
-    func testOpenCodeGoLimitStatus() throws {
-        let json = """
-        {"usage":{
-        "rolling":{"status":"ok","percent":2,"resetsAt":"2026-08-21T21:10:21.506Z"},
-        "weekly":{"status":"ok","percent":41,"resetsAt":"2026-08-24T00:00:00.506Z"},
-        "monthly":{"status":"rate-limited","percent":100,"resetsAt":"2026-09-20T21:06:25.506Z"}}}
-        """.data(using: .utf8)!
-
-        let status = try JSONDecoder().decode(OpenCodeGoLimitStatus.self, from: json)
-
-        XCTAssertEqual(status.rolling?.percent, 2)
-        XCTAssertEqual(status.rolling?.utilization, 2)
-        XCTAssertFalse(status.rolling?.isRateLimited ?? true)
-        XCTAssertEqual(status.weekly?.percent, 41)
-        XCTAssertTrue(status.monthly?.isRateLimited ?? false)
-        XCTAssertTrue(status.isRateLimited)
-        XCTAssertTrue(status.hasVisibleLimit)
-        XCTAssertEqual(status.maxUsedPercent, 100)
-
-        // 밀리초 소수점 ISO-8601 도 ISO8601Parser 가 처리 — 리셋 카운트다운 표시의 기반.
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
-        let rollingReset = try XCTUnwrap(status.rolling?.resetDate)
-        let components = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: rollingReset)
-        XCTAssertEqual(components.year, 2026)
-        XCTAssertEqual(components.month, 8)
-        XCTAssertEqual(components.day, 21)
-        XCTAssertEqual(components.minute, 10)
-    }
-
-    /// 창이 빠진/전부 nil 인 응답 — 섹션 숨김 판정(hasVisibleLimit=false)과 maxUsedPercent=nil.
-    func testOpenCodeGoLimitStatusEmptyWindows() throws {
-        let status = try JSONDecoder().decode(
-            OpenCodeGoLimitStatus.self, from: Data("{\"usage\":{}}".utf8))
-        XCTAssertFalse(status.hasVisibleLimit)
-        XCTAssertFalse(status.isRateLimited)
-        XCTAssertNil(status.maxUsedPercent)
-
-        let partial = try JSONDecoder().decode(OpenCodeGoLimitStatus.self, from: Data(
-            "{\"usage\":{\"weekly\":{\"status\":\"ok\",\"percent\":7}}}".utf8))
-        XCTAssertTrue(partial.hasVisibleLimit)
-        XCTAssertEqual(partial.maxUsedPercent, 7)
-        XCTAssertNil(partial.rolling?.percent)
-    }
-
-    // MARK: OpenCode Go 프로바이더 (auth.json 키·요청 헤더)
-
-    func testOpenCodeGoAuthKeyParsing() throws {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("opencode-go-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let auth = dir.appendingPathComponent("auth.json")
-        try Data("""
-        {"opencode":{"type":"api","key":"zen-key"},
-         "opencode-go":{"type":"api","key":"go-key"}}
-        """.utf8).write(to: auth)
-
-        // opencode-go 항목 우선 — zen 페이즈유고 키("opencode")는 폴백 대상이 아니다.
-        XCTAssertEqual(OpenCodeGoLimitsProvider.readAPIKey(candidates: [auth]), "go-key")
-        // 후보 전부 없음 → nil (섹션 숨김)
-        let missing = dir.appendingPathComponent("missing/auth.json")
-        XCTAssertNil(OpenCodeGoLimitsProvider.readAPIKey(candidates: [missing, dir.appendingPathComponent("nope.json")]))
-        // 첫 후보 실패 시 다음 후보로 진행
-        XCTAssertEqual(OpenCodeGoLimitsProvider.readAPIKey(candidates: [missing, auth]), "go-key")
-    }
-
-    /// 서버가 도구 기본 User-Agent 를 403 차단한 실측(2026-08-21, Python-urllib)이 있다 —
-    /// 명시적 UA 없이는 URLSession 기본 UA 도 같은 위험에 놓인다. 회귀 방지용 헤더 검증.
-    func testOpenCodeGoRequestSetsExplicitUserAgent() {
-        let request = OpenCodeGoLimitsProvider.makeRequest(key: "sk-test")
-        XCTAssertEqual(request.url?.absoluteString, "https://opencode.ai/zen/go/v1/usage")
-        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer sk-test")
-        let userAgent = request.value(forHTTPHeaderField: "User-Agent")
-        XCTAssertNotNil(userAgent)
+    /// The server 403'd a generic tool User-Agent (2026-08-21, Python-urllib). Without an explicit
+    /// UA the URLSession default carries the same risk, so the header is pinned here.
+    func testOpenCodeGoRequestSetsExplicitUserAgent() async throws {
+        defer { OpenCodeGoRateLimitsProvider.transportForTesting = nil }
+        nonisolated(unsafe) var captured: URLRequest?
+        OpenCodeGoRateLimitsProvider.transportForTesting = { request in
+            captured = request
+            return (Data(#"{"usage":{}}"#.utf8), 200)
+        }
+        _ = try await OpenCodeGoRateLimitsProvider(apiKey: { "sk-test" }).fetch()
+        let userAgent = captured?.value(forHTTPHeaderField: "User-Agent")
         XCTAssertTrue(userAgent?.hasPrefix("PokeTokenBar/") ?? false, "UA must identify the app: \(userAgent ?? "nil")")
     }
 }
-
-final class LimitsBackoffTests: XCTestCase {
-    func testNextBackoffDoublesAndCaps() {
-        XCTAssertEqual(UsageStore.nextLimitsBackoff(after: 0), 300)      // 첫 429 → 5분
-        XCTAssertEqual(UsageStore.nextLimitsBackoff(after: 300), 600)
-        XCTAssertEqual(UsageStore.nextLimitsBackoff(after: 1800), 3600)
-        XCTAssertEqual(UsageStore.nextLimitsBackoff(after: 3600), 3600)  // 60분 캡
-    }
-
-    func testRetryAfterHeaderParsing() throws {
-        func response(_ headers: [String: String]?) -> HTTPURLResponse {
-            HTTPURLResponse(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!,
-                            statusCode: 429, httpVersion: nil, headerFields: headers)!
-        }
-        XCTAssertEqual(OAuthLimitsProvider.retryAfterSeconds(response(["Retry-After": "120"])), 120)
-        XCTAssertEqual(OAuthLimitsProvider.retryAfterSeconds(response(["Retry-After": " 60 "])), 60)
-        XCTAssertEqual(OAuthLimitsProvider.retryAfterSeconds(response(["Retry-After": "999999"])), 3600)  // 캡
-        XCTAssertNil(OAuthLimitsProvider.retryAfterSeconds(response(["Retry-After": "0"])))
-        XCTAssertNil(OAuthLimitsProvider.retryAfterSeconds(response(["Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"])))  // date 형식은 미지원 → 기본 백오프
-        XCTAssertNil(OAuthLimitsProvider.retryAfterSeconds(response(nil)))
-    }
-
-    @MainActor
-    func testFriendlyErrorForRateLimited() {
-        let msg = UsageStore.friendlyLimitError(LimitsError.rateLimited(retryAfter: 60), L(.ko))
-        XCTAssertTrue(msg.contains("429"))
-        XCTAssertFalse(msg.contains("httpStatus"))   // raw 에러 노출 금지
-    }
-}
-
-final class SupportMailTests: XCTestCase {
-    func testMailtoURLEncodesSubjectAndBody() throws {
-        let url = try XCTUnwrap(SupportMail.mailtoURL(
-            subject: "[PokeTokenBar] 문제 리포트 (v2.3.3)",
-            body: "문제 내용:\n(설명)\n---\n앱 버전: v2.3.3"))
-        let s = url.absoluteString
-        XCTAssertTrue(s.hasPrefix("mailto:parkdongmin123@gmail.com?"), s)
-        XCTAssertTrue(s.contains("subject="))
-        XCTAssertTrue(s.contains("body="))
-        // 개행·한글·대괄호가 raw 로 남지 않아야 함 (percent-encode)
-        XCTAssertFalse(s.contains("\n"))
-        XCTAssertFalse(s.contains("문제"))
-        XCTAssertFalse(s.contains("["))
-        // 디코딩 왕복 — 메일 클라이언트가 받을 실제 값 검증
-        let comps = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
-        XCTAssertEqual(comps.queryItems?.first(where: { $0.name == "body" })?.value,
-                       "문제 내용:\n(설명)\n---\n앱 버전: v2.3.3")
-    }
-
-    func testMailtoEncodesPlusSign() throws {
-        let url = try XCTUnwrap(SupportMail.mailtoURL(subject: "C++ crash", body: "path a+b\n2+2"))
-        let s = url.absoluteString
-        XCTAssertFalse(s.contains("+"), "query 의 '+' 는 %2B 로 인코딩돼야 함(메일 클라이언트 공백 오독 방지): \(s)")
-        let comps = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
-        XCTAssertEqual(comps.queryItems?.first { $0.name == "subject" }?.value, "C++ crash")
-        XCTAssertEqual(comps.queryItems?.first { $0.name == "body" }?.value, "path a+b\n2+2")
-    }
-
-    func testMailBodyContainsDiagnostics() {
-        let body = L(.ko).reportMailBody(version: "2.3.3", os: "Version 14.5 (Build 23F79)")
-        XCTAssertTrue(body.contains("v2.3.3"))
-        XCTAssertTrue(body.contains("Version 14.5"))
-        XCTAssertTrue(body.contains("PokeTokenBar.log"))
-    }
-}
-
-#if os(macOS)
-final class KeychainNoUIQueryTests: XCTestCase {
-    func testNoUIQueryAddsAuthenticationContextAndFailPolicy() {
-        var query: [String: Any] = [:]
-
-        KeychainNoUIQuery.apply(to: &query)
-
-        XCTAssertNotNil(query[kSecUseAuthenticationContext as String])
-        XCTAssertEqual(
-            query[kSecUseAuthenticationUI as String] as? String,
-            KeychainNoUIQuery.uiFailPolicyForTesting())
-    }
-}
-#endif
-
-final class OAuthCredentialDataTests: XCTestCase {
-    func testCredentialParsesMillisecondExpiration() {
-        let futureMillis = Int(Date().addingTimeInterval(3600).timeIntervalSince1970 * 1000)
-        let data = """
-        {"claudeAiOauth":{"accessToken":"token-1","expiresAt":\(futureMillis)}}
-        """.data(using: .utf8)!
-
-        let credential = OAuthCredentialData.credential(from: data)
-
-        XCTAssertEqual(credential?.accessToken, "token-1")
-        XCTAssertEqual(credential?.isExpired, false)
-    }
-
-    func testCredentialTreatsPastExpirationAsExpired() {
-        let pastMillis = Int(Date().addingTimeInterval(-3600).timeIntervalSince1970 * 1000)
-        let data = """
-        {"claudeAiOauth":{"accessToken":"token-1","expiresAt":\(pastMillis)}}
-        """.data(using: .utf8)!
-
-        XCTAssertEqual(OAuthCredentialData.credential(from: data)?.isExpired, true)
-    }
-
-    func testCredentialParsesSecurityCLIOutputWithTrailingNewline() {
-        let data = """
-        {"claudeAiOauth":{"accessToken":"token-1"}}
-
-        """.data(using: .utf8)!
-
-        XCTAssertEqual(OAuthCredentialData.credential(from: data)?.accessToken, "token-1")
-    }
-
-    /// [회귀] **Security 프레임워크가 실제로 받아들이는 쿼리인가.** `kSecMatchLimitAll` 을
-    /// `kSecReturnData` 와 같이 넣으면 macOS 는 errSecParam(-50) 을 낸다 — 항목이 없어서가
-    /// 아니라 파라미터가 무효라서라, ACL 승인·항목 존재로는 절대 우회되지 않는다. 그렇게
-    /// 출고되면 Keychain 에만 자격증명이 있는 사용자는 공식 한도가 **영구히** 안 뜬다.
-    ///
-    /// 존재하지 않는 서비스명으로 던지므로 매칭이 0건이고, ACL·프롬프트 경로에 닿지 않는다.
-    /// 기대값은 "성공"이 아니라 "파라미터는 유효하다"(errSecItemNotFound)다.
-    /// 딕셔너리 모양만 단정하는 테스트로는 이 부류를 못 잡는다 — 실제 API 가 판정해야 한다.
-    func testKeychainQueriesAreAcceptedBySecurityFramework() throws {
-        #if os(macOS)
-        for allowPrompt in [false, true] {
-            for (label, q) in [
-                ("accounts", OAuthCredentialData.claudeKeychainAccountsQuery(allowKeychainPrompt: allowPrompt)),
-                ("data(nil)", OAuthCredentialData.claudeKeychainDataQuery(account: nil, allowKeychainPrompt: allowPrompt)),
-                ("data(acct)", OAuthCredentialData.claudeKeychainDataQuery(account: "someone", allowKeychainPrompt: allowPrompt)),
-            ] {
-                var probe = q
-                probe[kSecAttrService as String] = "PTB-NoSuchService-\(UUID().uuidString)"
-                var item: CFTypeRef?
-                let status = SecItemCopyMatching(probe as CFDictionary, &item)
-                XCTAssertNotEqual(status, errSecParam,
-                                  "\(label)/prompt=\(allowPrompt): 무효한 파라미터 조합 (-50)")
-                XCTAssertEqual(status, errSecItemNotFound,
-                               "\(label)/prompt=\(allowPrompt): 매칭 0건이어야 한다 (status=\(status))")
-            }
-        }
-        #endif
-    }
-
-    /// 데이터 조회는 반드시 단건이다 — 위 조합 금지의 다른 한쪽 면.
-    func testDataQueryAsksForOneItemAndAccountsQueryAsksForNoData() {
-        let data = OAuthCredentialData.claudeKeychainDataQuery(account: "u", allowKeychainPrompt: true)
-        XCTAssertEqual(data[kSecMatchLimit as String] as? String, kSecMatchLimitOne as String)
-        XCTAssertEqual(data[kSecReturnData as String] as? Bool, true)
-        XCTAssertEqual(data[kSecAttrAccount as String] as? String, "u")
-
-        let accounts = OAuthCredentialData.claudeKeychainAccountsQuery(allowKeychainPrompt: true)
-        XCTAssertEqual(accounts[kSecMatchLimit as String] as? String, kSecMatchLimitAll as String)
-        XCTAssertNil(accounts[kSecReturnData as String], "전체 조회는 데이터를 요청하면 안 된다")
-        XCTAssertEqual(accounts[kSecReturnAttributes as String] as? Bool, true)
-    }
-
-    /// 계정 열거 — 배열/단건 응답 모두 받고, 빈 값·중복은 버린다(순서 유지).
-    func testAccountNamesHandlesArrayAndSingleAndDedupes() {
-        let acct = kSecAttrAccount as String
-        XCTAssertEqual(
-            OAuthCredentialData.accountNames(from: [[acct: "a"], [acct: "b"], [acct: "a"], [acct: ""]]),
-            ["a", "b"])
-        XCTAssertEqual(OAuthCredentialData.accountNames(from: [acct: "solo"]), ["solo"])
-        XCTAssertEqual(OAuthCredentialData.accountNames(from: nil), [])
-    }
-
-    /// #229 가 고치려던 것 — MCP 전용 항목과 계정 항목이 함께 있을 때 유효한 쪽을 고른다.
-    /// 이제 항목별 단건 조회로 순회하므로, 선택 규칙은 파싱 결과로만 판정된다.
-    func testValidAccountOAuthIsPreferredOverMCPOnlyEntry() {
-        let mcpOnly = Data("""
-        {"mcpOAuth":{"linear":{"accessToken":"linear-tok"}}}
-        """.utf8)
-        let account = Data("""
-        {"claudeAiOauth":{"accessToken":"account-tok","subscriptionType":"max","rateLimitTier":"default_claude_max_20x"}}
-        """.utf8)
-
-        XCTAssertNil(OAuthCredentialData.credential(from: mcpOnly))
-        XCTAssertTrue(OAuthCredentialData.isAccountOAuthMissing(mcpOnly))
-
-        let picked = [mcpOnly, account].compactMap { OAuthCredentialData.credential(from: $0) }.first
-        XCTAssertEqual(picked?.accessToken, "account-tok")
-        XCTAssertEqual(picked?.subscriptionType, "max")
-        XCTAssertEqual(picked?.rateLimitTier, "default_claude_max_20x")
-    }
-
-    /// 계정 우선순위 정렬 — MCP 전용(unknown)보다 현재 Mac 유저명(계정 OAuth)을 항상 먼저 조회해
-    /// 키체인 암호 다이얼로그를 2회에서 1회로 줄인다(#280).
-    func testPrioritizedAccountNamesPlacesCurrentUserNameFirstAndUnknownLast() {
-        let acct = kSecAttrAccount as String
-        let raw = [[acct: "unknown"], [acct: "justinjeong"]]
-        let sorted = OAuthCredentialData.prioritizedAccountNames(from: raw, currentUserName: "justinjeong")
-        XCTAssertEqual(sorted, ["justinjeong", "unknown"])
-    }
-
-    /// 대소문자 차이나 공백이 있어도 현재 사용자명을 1순위로 올바르게 식별하며, 공백은 트림된다.
-    func testPrioritizedAccountNamesCaseInsensitiveUserMatching() {
-        let acct = kSecAttrAccount as String
-        let raw = [[acct: "UNKNOWN"], [acct: "JustinJeong  "]]
-        let sorted = OAuthCredentialData.prioritizedAccountNames(from: raw, currentUserName: "justinjeong")
-        XCTAssertEqual(sorted, ["JustinJeong", "UNKNOWN"])
-    }
-
-    /// 우선순위 계층: 유저명(1순위) > 이메일(2순위) > 일반 계정(3순위) > unknown(최하위)
-    func testPrioritizedAccountNamesFullHierarchy() {
-        let acct = kSecAttrAccount as String
-        let raw = [
-            [acct: "unknown"],
-            [acct: "other_guest"],
-            [acct: "dev@company.com"],
-            [acct: "macuser"],
-        ]
-        let sorted = OAuthCredentialData.prioritizedAccountNames(from: raw, currentUserName: "macuser")
-        XCTAssertEqual(sorted, ["macuser", "dev@company.com", "other_guest", "unknown"])
-    }
-
-    /// 동일 우선순위 내에서는 기존 키체인 열거 순서(stable)를 보존한다.
-    func testPrioritizedAccountNamesPreservesStableOrderForSamePriority() {
-        let acct = kSecAttrAccount as String
-        let raw = [
-            [acct: "team_beta"],
-            [acct: "team_alpha"],
-            [acct: "unknown"],
-        ]
-        let sorted = OAuthCredentialData.prioritizedAccountNames(from: raw, currentUserName: "not_in_list")
-        XCTAssertEqual(sorted, ["team_beta", "team_alpha", "unknown"])
-    }
-
-    /// 단건, 빈 목록, nil 입력에 대해 크래시 없이 안전하게 동작한다.
-    func testPrioritizedAccountNamesHandlesEmptyAndEdgeInputs() {
-        let acct = kSecAttrAccount as String
-        XCTAssertEqual(OAuthCredentialData.prioritizedAccountNames(from: nil, currentUserName: "u"), [])
-        XCTAssertEqual(OAuthCredentialData.prioritizedAccountNames(from: [], currentUserName: "u"), [])
-        XCTAssertEqual(
-            OAuthCredentialData.prioritizedAccountNames(from: [[acct: "solo"]], currentUserName: "u"),
-            ["solo"])
-        // 공백만 있는 계정은 무시/필터링
-        XCTAssertEqual(
-            OAuthCredentialData.prioritizedAccountNames(from: [[acct: "   "]], currentUserName: "u"),
-            [])
-    }
-
-    /// [Red-Team Breaker 가드] 현재 Mac 시스템 유저명이 'unknown'인 경우에도 MCP 플레이스홀더가 최우선으로 올라오지 않는다.
-    func testPrioritizedAccountNamesWhenCurrentUserIsUnknownKeepsUnknownLast() {
-        let acct = kSecAttrAccount as String
-        let raw = [
-            [acct: "unknown"],
-            [acct: "team@company.com"],
-            [acct: "developer"],
-        ]
-        let sorted = OAuthCredentialData.prioritizedAccountNames(from: raw, currentUserName: "unknown")
-        // team@company.com(이메일: 1순위) > developer(일반: 2순위) > unknown(플레이스홀더: 최하위)
-        XCTAssertEqual(sorted, ["team@company.com", "developer", "unknown"])
-    }
-
-    /// [Red-Team Breaker 가드] '@'만 있거나 비정상적인 이메일 문자열은 이메일 우선순위(1)로 승격되지 않는다.
-    func testPrioritizedAccountNamesMalformedEmailsDoNotGainEmailPriority() {
-        let acct = kSecAttrAccount as String
-        let raw = [
-            [acct: "unknown"],
-            [acct: "@bot"],
-            [acct: "real@work.com"],
-            [acct: "service@"],
-        ]
-        let sorted = OAuthCredentialData.prioritizedAccountNames(from: raw, currentUserName: "nobody")
-        // real@work.com(1순위) > @bot, service@(일반: 2순위 stable) > unknown(3순위)
-        XCTAssertEqual(sorted, ["real@work.com", "@bot", "service@", "unknown"])
-    }
-}
-

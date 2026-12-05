@@ -24,6 +24,7 @@ LOGIC_CORE=(
   "Sources/PokeTokenBar/Core/CollectionWeight.swift"
   "Sources/PokeTokenBar/Core/KoreanParticle.swift"
   "Sources/PokeTokenBar/Core/CompanionStore.swift"
+  "Sources/PokeTokenBar/Core/PokedexRegion.swift"
   "Sources/PokeTokenBar/Core/PokemonProfile.swift"
   "Sources/PokeTokenBar/Core/PokemonNameLocalization.swift"
   "Sources/PokeTokenBar/Core/LocalizationErrors.swift"
@@ -42,6 +43,7 @@ LOGIC_CORE=(
   # The counting engine moved to the shared package (the iPhone counts too). The Mac test binary
   # compiles it and exercises it through LocalUsageReader, so it stays under this gate.
   "PokeTokenBarShared/Sources/PokeTokenBarShared/UsageEngine.swift"
+  "Sources/PokeTokenBar/Core/AgentActivity.swift"
 )
 
 echo "▶ swift test (--enable-code-coverage)"

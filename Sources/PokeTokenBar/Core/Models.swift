@@ -159,62 +159,6 @@ struct CodexRateLimitStatus: Decodable, Sendable {
     }
 }
 
-// MARK: - OpenCode Go limits (opencode.ai/zen/go/v1/usage)
-
-/// OpenCode Go 구독의 한도 창 하나 — 달러 예산($12/$30/$60)의 사용률 백분율.
-/// 달러 한도 자체는 응답에 없으므로(공식 문서상 고정) %만 표시한다.
-struct OpenCodeGoLimitWindow: Decodable, Sendable {
-    /// "ok" | "rate-limited" — 창 소진 시 "rate-limited".
-    var status: String?
-    var percent: Int?
-    var resetsAt: String?
-
-    var utilization: Double? { percent.map(Double.init) }
-    var isRateLimited: Bool { status == "rate-limited" }
-    var resetDate: Date? { resetsAt.flatMap { ISO8601Parser.date(from: $0) } }
-}
-
-/// OpenCode Go 구독 한도 — 5h rolling / 주간 / 월간 세 창. 응답은 `{"usage": {...}}` 로 중첩된다.
-/// 200 응답 자체가 Go 구독 보유를 뜻한다(미구독 키는 403).
-struct OpenCodeGoLimitStatus: Decodable, Sendable {
-    var rolling: OpenCodeGoLimitWindow?
-    var weekly: OpenCodeGoLimitWindow?
-    var monthly: OpenCodeGoLimitWindow?
-
-    init(rolling: OpenCodeGoLimitWindow? = nil,
-         weekly: OpenCodeGoLimitWindow? = nil,
-         monthly: OpenCodeGoLimitWindow? = nil) {
-        self.rolling = rolling
-        self.weekly = weekly
-        self.monthly = monthly
-    }
-
-    private enum CodingKeys: String, CodingKey { case usage }
-    private enum WindowKeys: String, CodingKey { case rolling, weekly, monthly }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let usage = try container.nestedContainer(keyedBy: WindowKeys.self, forKey: .usage)
-        rolling = try usage.decodeIfPresent(OpenCodeGoLimitWindow.self, forKey: .rolling)
-        weekly = try usage.decodeIfPresent(OpenCodeGoLimitWindow.self, forKey: .weekly)
-        monthly = try usage.decodeIfPresent(OpenCodeGoLimitWindow.self, forKey: .monthly)
-    }
-
-    var hasVisibleLimit: Bool {
-        rolling?.utilization != nil || weekly?.utilization != nil || monthly?.utilization != nil
-    }
-
-    /// 세 창 중 어느 하나라도 소진(rate-limited) 상태면 true — "한도 도달" 배지 표시용.
-    var isRateLimited: Bool {
-        [rolling, weekly, monthly].contains { $0?.isRateLimited == true }
-    }
-
-    /// 메뉴바 표기·경고 판정용 — 세 창 중 최대 사용률.
-    var maxUsedPercent: Int? {
-        [rolling?.percent, weekly?.percent, monthly?.percent].compactMap { $0 }.max()
-    }
-}
-
 // MARK: - Antigravity Quota Summary (CloudCode PredictionService)
 
 public struct AntigravityQuotaBucket: Decodable, Sendable {
@@ -459,6 +403,158 @@ public struct CursorRateLimitStatus: Decodable, Sendable {
     }
 }
 
+// MARK: - OpenCode Go limits (opencode.ai/zen/go/v1/usage)
+
+/// One OpenCode Go window. The server reports a percentage of the dollar allowance, not dollars.
+public struct OpenCodeGoWindow: Decodable, Sendable, Equatable {
+    /// Raw server status (`"ok"` observed). Kept as text so an unknown value cannot fail the decode.
+    public var status: String?
+    public var percent: Double?
+    public var resetsAt: String?
+
+    public init(status: String? = nil, percent: Double? = nil, resetsAt: String? = nil) {
+        self.status = status
+        self.percent = percent
+        self.resetsAt = resetsAt
+    }
+
+    public var resetDate: Date? {
+        guard let resetsAt else { return nil }
+        return ISO8601Parser.date(from: resetsAt)
+    }
+
+    /// The server keeps the last window until the next request opens a new one, so a reset time in the
+    /// past means the window already ended: nothing of it is used any more.
+    func hasEnded(now: Date) -> Bool {
+        guard let reset = resetDate else { return false }
+        return reset <= now
+    }
+
+    /// Percentage that still counts at `now` — 0 once the window has ended.
+    func utilization(now: Date) -> Double? {
+        guard let percent else { return nil }
+        return hasEnded(now: now) ? 0 : max(0, percent)
+    }
+
+    /// Reset time to show, or nil once it has passed.
+    func activeReset(now: Date) -> Date? {
+        hasEnded(now: now) ? nil : resetDate
+    }
+}
+
+public struct OpenCodeGoRateLimitStatus: Decodable, Sendable, Equatable {
+    public var rolling: OpenCodeGoWindow?
+    public var weekly: OpenCodeGoWindow?
+    public var monthly: OpenCodeGoWindow?
+
+    public init(rolling: OpenCodeGoWindow? = nil, weekly: OpenCodeGoWindow? = nil, monthly: OpenCodeGoWindow? = nil) {
+        self.rolling = rolling
+        self.weekly = weekly
+        self.monthly = monthly
+    }
+
+    public var hasVisibleLimit: Bool {
+        [rolling, weekly, monthly].contains { $0?.percent != nil }
+    }
+
+    private enum RootKeys: String, CodingKey { case usage }
+    private enum UsageKeys: String, CodingKey { case rolling, weekly, monthly }
+
+    public init(from decoder: Decoder) throws {
+        let root = try decoder.container(keyedBy: RootKeys.self)
+        let usage = try root.nestedContainer(keyedBy: UsageKeys.self, forKey: .usage)
+        rolling = try? usage.decodeIfPresent(OpenCodeGoWindow.self, forKey: .rolling)
+        weekly = try? usage.decodeIfPresent(OpenCodeGoWindow.self, forKey: .weekly)
+        monthly = try? usage.decodeIfPresent(OpenCodeGoWindow.self, forKey: .monthly)
+    }
+}
+
+// MARK: - Grok credit limits (cli-chat-proxy.grok.com/v1/billing?format=credits)
+
+/// The Grok subscription's credit allowance for the current usage period, as the Grok CLI `/usage`
+/// modal shows it. The server reports percentages, not credits.
+public struct GrokCreditStatus: Decodable, Sendable, Equatable {
+    public struct Period: Decodable, Sendable, Equatable {
+        /// `USAGE_PERIOD_TYPE_WEEKLY` observed. Kept as text so an unknown value cannot fail the decode.
+        public var type: String?
+        public var start: String?
+        public var end: String?
+
+        public init(type: String? = nil, start: String? = nil, end: String? = nil) {
+            self.type = type
+            self.start = start
+            self.end = end
+        }
+    }
+
+    public struct ProductUsage: Decodable, Sendable, Equatable {
+        public var product: String?
+        public var usagePercent: Double?
+
+        public init(product: String? = nil, usagePercent: Double? = nil) {
+            self.product = product
+            self.usagePercent = usagePercent
+        }
+    }
+
+    public var currentPeriod: Period?
+    public var creditUsagePercent: Double?
+    public var productUsage: [ProductUsage]
+
+    public init(currentPeriod: Period? = nil, creditUsagePercent: Double? = nil, productUsage: [ProductUsage] = []) {
+        self.currentPeriod = currentPeriod
+        self.creditUsagePercent = creditUsagePercent
+        self.productUsage = productUsage
+    }
+
+    public var hasVisibleLimit: Bool { creditUsagePercent != nil }
+
+    public var periodStart: Date? { currentPeriod?.start.flatMap(ISO8601Parser.date(from:)) }
+    public var periodEnd: Date? { currentPeriod?.end.flatMap(ISO8601Parser.date(from:)) }
+
+    public var isWeekly: Bool { currentPeriod?.type == "USAGE_PERIOD_TYPE_WEEKLY" }
+    public var isMonthly: Bool { currentPeriod?.type == "USAGE_PERIOD_TYPE_MONTHLY" }
+
+    /// Length of the period, for the pace marker.
+    public var periodSpan: TimeInterval? {
+        guard let start = periodStart, let end = periodEnd, end > start else { return nil }
+        return end.timeIntervalSince(start)
+    }
+
+    /// A kept status can outlive its period (the token expired, so no newer status arrived).
+    /// Once the period has ended, none of it counts any more.
+    func hasEnded(now: Date) -> Bool {
+        guard let end = periodEnd else { return false }
+        return end <= now
+    }
+
+    func utilization(now: Date) -> Double? {
+        guard let creditUsagePercent else { return nil }
+        return hasEnded(now: now) ? 0 : max(0, creditUsagePercent)
+    }
+
+    func activeReset(now: Date) -> Date? {
+        hasEnded(now: now) ? nil : periodEnd
+    }
+
+    /// Per-product shares of the allowance, in server order, without products that used nothing.
+    func usedProducts(now: Date) -> [ProductUsage] {
+        guard !hasEnded(now: now) else { return [] }
+        return productUsage.filter { ($0.usagePercent ?? 0) > 0 && $0.product != nil }
+    }
+
+    private enum RootKeys: String, CodingKey { case config }
+    private enum ConfigKeys: String, CodingKey { case currentPeriod, creditUsagePercent, productUsage }
+
+    public init(from decoder: Decoder) throws {
+        let root = try decoder.container(keyedBy: RootKeys.self)
+        let config = try root.nestedContainer(keyedBy: ConfigKeys.self, forKey: .config)
+        currentPeriod = try? config.decodeIfPresent(Period.self, forKey: .currentPeriod)
+        creditUsagePercent = try? config.decodeIfPresent(Double.self, forKey: .creditUsagePercent)
+        productUsage = (try? config.decodeIfPresent([ProductUsage].self, forKey: .productUsage)) ?? []
+    }
+}
+
 // MARK: - Provider snapshot
 
 struct ProviderSnapshot: Sendable, Identifiable {
@@ -471,6 +567,8 @@ struct ProviderSnapshot: Sendable, Identifiable {
     /// This month's day-by-day totals (month start → today, empty days as zeros), or `nil` when
     /// the provider cannot produce a series. Defaulted so existing call sites stay unchanged.
     var monthDaily: [DailyUsage]? = nil
+    /// Rolling recent day-by-day totals (21 days → today), or `nil`.
+    var recentDaily: [DailyUsage]? = nil
     var fetchedAt: Date
     /// Mirrors `UsageProvider.reportsCost`. Default keeps existing call sites unchanged.
     var reportsCost: Bool = true
@@ -479,4 +577,22 @@ struct ProviderSnapshot: Sendable, Identifiable {
 
     var id: String { providerID }
     var todayTotalTokens: Int { today?.totalTokens ?? 0 }
+}
+
+enum DailyTrendWindow: String, CaseIterable, Identifiable, Sendable {
+    case d7 = "7d"
+    case d14 = "14d"
+    case d21 = "21d"
+    case month = "month"
+
+    var id: String { rawValue }
+
+    var dayCount: Int? {
+        switch self {
+        case .d7: return 7
+        case .d14: return 14
+        case .d21: return 21
+        case .month: return nil
+        }
+    }
 }

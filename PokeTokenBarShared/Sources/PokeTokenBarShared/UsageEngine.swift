@@ -542,15 +542,37 @@ public enum UsageAggregation {
     {
         var calendar = Calendar.current
         calendar.timeZone = timeZone
+        return dailySeries(entries: entries, startDay: startOfMonth(now, calendar: calendar),
+                           endDay: now, timeZone: timeZone)
+    }
+
+    /// Rolling window daily series (e.g. 7, 14, 21 days up to today).
+    public static func rollingDailySeries(entries: [UsageEntry], days: Int, now: Date,
+                                          timeZone: TimeZone = .current) -> [DailyUsage]
+    {
+        var calendar = Calendar.current
+        calendar.timeZone = timeZone
+        let start = startOfRollingWindow(days: days, from: now, calendar: calendar)
+        return dailySeries(entries: entries, startDay: start, endDay: now, timeZone: timeZone)
+    }
+
+    /// Day-by-day totals over the calendar days `startDay...endDay`. The date axis is built from the
+    /// range and entries are folded onto it, so entries outside the range are dropped and days
+    /// without entries are explicit zeros (see `monthDailySeries`).
+    public static func dailySeries(entries: [UsageEntry], startDay: Date, endDay: Date,
+                                   timeZone: TimeZone = .current) -> [DailyUsage]
+    {
+        var calendar = Calendar.current
+        calendar.timeZone = timeZone
         let fmt = localDayFormatter(timeZone: timeZone)
 
         var days: [String] = []
-        var cursor = calendar.startOfDay(for: startOfMonth(now, calendar: calendar))
-        let lastDay = calendar.startOfDay(for: now)
+        var cursor = calendar.startOfDay(for: startDay)
+        let lastDay = calendar.startOfDay(for: endDay)
         while cursor <= lastDay {
             days.append(fmt.string(from: cursor))
             // `date(byAdding:)` rather than +86400 — a DST day is 23 or 25 hours long and a fixed
-            // stride would drift the axis off the calendar for the rest of the month
+            // stride would drift the axis off the calendar
             // (`testAxisLengthMatchesTheDayOfMonthInEveryMonthAndAcrossDSTTimeZones`).
             // The `else` is an API-forced unwrap with no reachable trigger on a Gregorian date,
             // like the `?? date` in `startOfMonth`/`startOfWeek` — not a guard worth a test.
@@ -558,12 +580,9 @@ public enum UsageAggregation {
             cursor = next
         }
 
-        // `days` 는 여기서 항상 비어 있지 않다 — `startOfMonth(now) <= now` 라 위 루프가 최소 한 번
-        // 돈다. 그래서 empty 가드를 두지 않는다(도달 불가한 분기는 커버리지에 ^0 으로 남고, 읽는 사람
-        // 에게 "빌 수 있다"는 잘못된 신호를 준다). 아래 `Set`·`map` 은 빈 배열에서도 안전하다.
-        let inMonth = Set(days)
+        let inRange = Set(days)
         var buckets: [String: UsageBucket] = [:]
-        for e in entries where inMonth.contains(e.localDay) {
+        for e in entries where inRange.contains(e.localDay) {
             buckets[e.localDay, default: UsageBucket()].add(e)
         }
 
@@ -603,22 +622,50 @@ public enum UsageAggregation {
         calendar.date(from: calendar.dateComponents([.year, .month], from: date)) ?? date
     }
 
-    public static func startOfWeek(_ date: Date) -> Date {
-        Calendar.current.dateInterval(of: .weekOfYear, for: date)?.start ?? date
+    public static func startOfWeek(_ date: Date, calendar: Calendar = .current) -> Date {
+        calendar.dateInterval(of: .weekOfYear, for: date)?.start ?? date
     }
 
-    /// enrichment(활성 블록·이번 주·이번 달)를 한 번의 스캔에서 모두 도출하므로, mtime 하한은
-    /// 그 세 윈도우 중 **가장 이른 시작**이어야 한다. append-only 로그에서 "범위 시작 이전에 수정된
+    public static let maxDailyTrendWindowDays = 21
+
+    /// First visible day's calendar start (`00:00` in `calendar.timeZone`) for an N-day rolling
+    /// trend ending on `date`. Deriving this via calendar day arithmetic rather than a fixed
+    /// `days * 86_400` second offset keeps the scan lower bound aligned with `00:00` of the first
+    /// chart day even when the window crosses a 25-hour DST fall-back day.
+    public static func startOfRollingWindow(days: Int = maxDailyTrendWindowDays, from date: Date,
+                                            calendar: Calendar = .current) -> Date
+    {
+        let clampedDays = max(1, days)
+        let todayStart = calendar.startOfDay(for: date)
+        let targetDay = calendar.date(byAdding: .day, value: -(clampedDays - 1), to: todayStart) ?? todayStart
+        return calendar.startOfDay(for: targetDay)
+    }
+
+    /// enrichment(활성 블록·이번 주·이번 달·롤링 21일 추이)를 한 번의 스캔에서 모두 도출하므로, mtime 하한은
+    /// 모든 표시 윈도우 중 **가장 이른 시작**이어야 한다. append-only 로그에서 "범위 시작 이전에 수정된
     /// 파일엔 범위 내 엔트리가 없다"는 전제가 성립하려면 스캔 하한 ≤ 모든 표시 윈도우의 시작이어야 하기 때문.
     ///
-    /// 함정: monthStart 만 하한으로 쓰면 **월초**에 이번 주 시작(weekStart)이 지난달로 넘어가고
-    /// (2026년 12개월 중 11개월이 그렇다) 자정 직후엔 5h 블록이 어제로 넘어가, 지난달에 수정된 세션
-    /// 파일이 스캔에서 빠지며 주간 합계·번레이트가 며칠간 과소집계된다. min 으로 그 경계를 흡수한다.
+    /// 함정: monthStart 만 하한으로 쓰면 **월초**에 이번 주 시작(weekStart)이나 21일 롤링 시작이 지난달로
+    /// 넘어가고 자정 직후엔 5h 블록이 어제로 넘어가, 지난달에 수정된 세션 파일이 스캔에서 빠지며 합계·차트·
+    /// 번레이트가 과소집계된다. 또한 21일 창을 고정 초(`21 * 86400`)로 빼면 25시간인 DST fall-back 날 밤에
+    /// 첫 표시 날짜의 새벽(00:00~00:59) 세션이 잘린다. 달력 기준 첫 표시 날짜 자정을 포함한 min 으로 경계를 흡수한다.
     /// (OpenCode/Hermes 경로엔 이미 `now-7일` 하한이 있었으나 Claude/Codex/Gemini 경로엔 없어
-    /// 드리프트했다 — 네 프로바이더가 이 단일 소스를 공유하게 통일.)
-    public static func enrichmentScanStart(now: Date) -> Date {
-        min(startOfMonth(now), startOfWeek(now), now.addingTimeInterval(-blockWindow),
-            now.addingTimeInterval(-recentUseWindow))
+    /// 드리프트했다 — 모든 프로바이더가 이 단일 소스를 공유하게 통일.)
+    public static func enrichmentScanStart(now: Date, calendar: Calendar = .current) -> Date {
+        min(startOfMonth(now, calendar: calendar),
+            startOfWeek(now, calendar: calendar),
+            now.addingTimeInterval(-blockWindow),
+            now.addingTimeInterval(-recentUseWindow),
+            startOfRollingWindow(days: maxDailyTrendWindowDays, from: now, calendar: calendar))
+    }
+
+    /// Calculate whole calendar days between two "yyyy-MM-dd" keys. Positive when `to` is later than `from`.
+    public static func dayDifference(from: String, to: String, timeZone: TimeZone = .current) -> Int? {
+        let fmt = localDayFormatter(timeZone: timeZone)
+        guard let d1 = fmt.date(from: from), let d2 = fmt.date(from: to) else { return nil }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = timeZone
+        return cal.dateComponents([.day], from: d1, to: d2).day
     }
 
     public static func monthKey(_ date: Date) -> String {
@@ -680,19 +727,22 @@ public struct ProviderEnrichment: Sendable {
     /// Comes out of the same scan as `monthTotal` and is gated by the same `periodsOK`.
     /// `nil` means this provider cannot produce a series; aggregation uses available providers.
     public var monthDaily: [DailyUsage]?
+    /// Rolling day-by-day totals (21 days → today, empty days as zeros).
+    public var recentDaily: [DailyUsage]?
     public var periodsOK = false
     /// Newest entry with tokens. Unlike week/month totals it does not reset at a calendar boundary,
     /// so it keeps the tab (and its official limits) of a provider used recently but not today (#336).
     public var lastUsage: Date?
 
     public init(activeBlock: BlockUsage? = nil, blocksOK: Bool = false, weekTotal: PeriodUsage? = nil,
-                monthTotal: PeriodUsage? = nil, monthDaily: [DailyUsage]? = nil, periodsOK: Bool = false,
-                lastUsage: Date? = nil) {
+                monthTotal: PeriodUsage? = nil, monthDaily: [DailyUsage]? = nil,
+                recentDaily: [DailyUsage]? = nil, periodsOK: Bool = false, lastUsage: Date? = nil) {
         self.activeBlock = activeBlock
         self.blocksOK = blocksOK
         self.weekTotal = weekTotal
         self.monthTotal = monthTotal
         self.monthDaily = monthDaily
+        self.recentDaily = recentDaily
         self.periodsOK = periodsOK
         self.lastUsage = lastUsage
     }
@@ -724,10 +774,13 @@ extension ProviderEnrichment {
             entries: entries, periodKey: UsageAggregation.monthKey(now),
             fromDay: fmt.string(from: monthStart), toDay: fmt.string(from: now))
         let series = UsageAggregation.monthDailySeries(entries: entries, now: now)
+        let recent = UsageAggregation.rollingDailySeries(
+            entries: entries, days: UsageAggregation.maxDailyTrendWindowDays, now: now)
 
         result.weekTotal = week
         result.monthTotal = month
         result.monthDaily = series
+        result.recentDaily = recent
         result.periodsOK = true
         // Zero-token `<synthetic>` records are not use: an installed-only provider stays hidden (#56).
         result.lastUsage = entries.lazy.filter { $0.total > 0 }.map(\.date).max()

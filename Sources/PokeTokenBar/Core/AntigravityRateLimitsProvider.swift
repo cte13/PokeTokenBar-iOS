@@ -19,13 +19,15 @@ public struct AntigravityRateLimitsProvider: AntigravityLimitsProviding, Sendabl
     public static let googleClientID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
 
     private let tokenCache: AntigravityTokenCache
+    private let urlSession: URLSession
 
     public init() {
-        self.tokenCache = .shared
+        self.init(tokenCache: .shared, urlSession: .shared)
     }
 
-    init(tokenCache: AntigravityTokenCache) {
+    init(tokenCache: AntigravityTokenCache, urlSession: URLSession = .shared) {
         self.tokenCache = tokenCache
+        self.urlSession = urlSession
     }
 
     public var hasTokenFile: Bool {
@@ -64,45 +66,85 @@ public struct AntigravityRateLimitsProvider: AntigravityLimitsProviding, Sendabl
         endpoints.append(Self.primaryURL)
 
         var lastError: Error?
+        var sawUnresolvedForbidden = false
         for endpoint in endpoints {
-            var request = URLRequest(url: endpoint, timeoutInterval: 15)
-            request.httpMethod = "POST"
-            request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.setValue("antigravity/2.9.1", forHTTPHeaderField: "User-Agent")
-            request.httpBody = Data("{}".utf8)
-
             do {
-                let (data, response) = try await URLSession.shared.data(for: request)
-                if let http = response as? HTTPURLResponse {
-                    if http.statusCode == 200 {
-                        return try JSONDecoder().decode(AntigravityRateLimitStatus.self, from: data)
-                    }
-                    if http.statusCode == 429 {
-                        throw LimitsError.rateLimited(retryAfter: OAuthLimitsProvider.retryAfterSeconds(http))
-                    }
-                    if http.statusCode == 401 || http.statusCode == 403 {
-                        // 이유는 상태코드가 아니라 본문에 있다. 남기지 않으면 원인 추적이 남의 로그
-                        // 고고학이 된다 — 실측 403 의 원인(antigravity-cli 는 이 메서드를 아예 호출하지
-                        // 않는다)을 알아내는 데 CLI 로그를 뒤져야 했다. 자격증명은 요청 헤더에만 있고
-                        // 응답 본문에는 없다. 길이는 잘라서 로그 회전 예산을 지킨다.
-                        let reason = String(data: data.prefix(200), encoding: .utf8)?
-                            .replacingOccurrences(of: "\n", with: " ")
-                            .trimmingCharacters(in: .whitespaces) ?? "<본문 해석 불가>"
-                        AppLog.writeIfChanged("antigravity-http-\(http.statusCode)",
-                                              "antigravity limits http \(http.statusCode): \(reason)")
-                        throw LimitsError.httpStatus(http.statusCode)
-                    }
-                    lastError = LimitsError.httpStatus(http.statusCode)
-                    continue
+                var (data, http) = try await postCloudCode(
+                    url: endpoint, accessToken: accessToken, body: Data("{}".utf8))
+                // Some accounts require the project from loadCodeAssist on quota requests (#501).
+                if http.statusCode == 403,
+                   let project = try await fetchProjectID(forQuotaURL: endpoint, accessToken: accessToken) {
+                    let body = try JSONEncoder().encode(["project": project])
+                    (data, http) = try await postCloudCode(url: endpoint, accessToken: accessToken, body: body)
                 }
-            } catch let error as LimitsError {
-                throw error
+                if http.statusCode == 200 {
+                    return try JSONDecoder().decode(AntigravityRateLimitStatus.self, from: data)
+                }
+                if http.statusCode == 403 {
+                    sawUnresolvedForbidden = true
+                    // 이유는 상태코드가 아니라 본문에 있다. 남기지 않으면 원인 추적이 남의 로그
+                    // 고고학이 된다 — 실측 403 의 원인을 알아내는 데 CLI 로그를 뒤져야 했다. 자격증명은
+                    // 요청 헤더에만 있고 응답 본문에는 없다. 길이는 잘라서 로그 회전 예산을 지킨다.
+                    let reason = String(data: data.prefix(200), encoding: .utf8)?
+                        .replacingOccurrences(of: "\n", with: " ")
+                        .trimmingCharacters(in: .whitespaces) ?? "<본문 해석 불가>"
+                    AppLog.writeIfChanged("antigravity-http-\(http.statusCode)",
+                                          "antigravity limits http \(http.statusCode): \(reason)")
+                }
+                lastError = LimitsError.httpStatus(http.statusCode)
             } catch {
-                lastError = error
+                try Task.checkCancellation()
+                switch error {
+                case LimitsError.httpStatus(401), LimitsError.rateLimited:
+                    throw error
+                default:
+                    lastError = error
+                }
             }
         }
+        // A failed fallback must not hide the quota 403 from the token refresh path.
+        if sawUnresolvedForbidden {
+            throw LimitsError.httpStatus(403)
+        }
         throw lastError ?? LimitsError.httpStatus(500)
+    }
+
+    private func postCloudCode(url: URL, accessToken: String, body: Data) async throws -> (Data, HTTPURLResponse) {
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("antigravity/2.9.1", forHTTPHeaderField: "User-Agent")
+        request.httpBody = body
+
+        let (data, response) = try await urlSession.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+        if http.statusCode == 429 {
+            throw LimitsError.rateLimited(retryAfter: OAuthLimitsProvider.retryAfterSeconds(http))
+        }
+        if http.statusCode == 401 {
+            throw LimitsError.httpStatus(http.statusCode)
+        }
+        return (data, http)
+    }
+
+    private func fetchProjectID(forQuotaURL quotaURL: URL, accessToken: String) async throws -> String? {
+        let loadURL = quotaURL.deletingLastPathComponent().appendingPathComponent("v1internal:loadCodeAssist")
+        let (data, http) = try await postCloudCode(
+            url: loadURL, accessToken: accessToken, body: Data("{}".utf8))
+        // A project lookup outage leaves the cached credential usable for the next poll.
+        if (500...599).contains(http.statusCode) {
+            throw LimitsError.httpStatus(http.statusCode)
+        }
+        guard http.statusCode == 200,
+              let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let project = json["cloudaicompanionProject"] as? String,
+              !project.isEmpty else {
+            return nil
+        }
+        return project
     }
 }
 
@@ -163,7 +205,8 @@ actor AntigravityTokenCache {
         persistentStoreURL: URL? = nil,
         tokenRefresher: AntigravityTokenRefresher? = nil,
         clientSecretSource: (@Sendable () -> [String])? = nil,
-        credentialRevoker: AntigravityCredentialRevoker? = nil
+        credentialRevoker: AntigravityCredentialRevoker? = nil,
+        urlSession: URLSession = .shared
     ) {
         self.credentialRevoker = credentialRevoker ?? { await Self.revokeAtGoogle(refreshToken: $0) }
         self.clientSecretSource = clientSecretSource ?? { AntigravityClientSecret.candidates() }
@@ -176,8 +219,10 @@ actor AntigravityTokenCache {
             // 테스트 등에서 tokenFileURLs 를 명시적으로 주입한 경우 실제 앱 상태 디렉토리를 오염시키지 않음
             self.persistentStoreURL = nil
         }
+        // `urlSession` only feeds the default refresher — upstream's tests route the token endpoint
+        // through the same mocked session as the quota calls.
         self.tokenRefresher = tokenRefresher ?? {
-            await Self.refreshGoogleToken(refreshToken: $0, clientSecret: $1)
+            await Self.refreshGoogleToken(refreshToken: $0, clientSecret: $1, session: urlSession)
         }
     }
 
@@ -525,7 +570,8 @@ actor AntigravityTokenCache {
 
     static func refreshGoogleToken(
         refreshToken: String,
-        clientSecret: String?
+        clientSecret: String?,
+        session: URLSession = .shared
     ) async -> AntigravityRefreshOutcome {
         // secret 없이 보내면 Google 이 항상 400 이다 — 네트워크를 칠 이유가 없으므로 게이트보다 앞에 둔다.
         guard let clientSecret, !clientSecret.isEmpty else { return .clientRejected }
@@ -535,7 +581,7 @@ actor AntigravityTokenCache {
 
         let request = makeRefreshRequest(refreshToken: refreshToken, clientSecret: clientSecret)
 
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse else {
             return .transient   // 네트워크 도달 실패 — 자격증명 판정 근거가 없다.
         }

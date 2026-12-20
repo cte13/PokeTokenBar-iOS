@@ -507,6 +507,11 @@ read_when:
   패치·마이너가 단가 한 칸만 바꿀 수 있으면 **정확 매칭 행을 표에 추가**하고, 폴백이 우연히 맞는
   모델(예: `claude-opus-5` → opus 폴백)은 건드리지 않는다. 가드: `testPricingExactAndFallbackAndZero`
   의 `claude-fable-5-1` cache-read $0.25 단언.
+  Fable 5.2 (2026-11-10): a new exact model ID had no row, so costs were unavailable.
+  Existing tests only enumerated earlier releases. `testFable52StandardRatesAndUsageCost`
+  fails without the row and checks all four official rates, normalized IDs, and the daily
+  cost text with mixed cache usage. The known-model list now includes `claude-fable-5-2`;
+  unknown future Fable IDs still remain unpriced. No family fallback is introduced.
 - **폴백을 제거하는 것은 그 폴백이 덮던 *모든 입력*에 대한 동작 변경이다 — 지우기 전에 그 입력을 열거하라.**
   #289 가 `contains("opus")` 류 패밀리 폴백을 없앨 때(그 자체는 #277 때문에 옳다) 폴백으로만
   가격이 매겨지던 `claude-opus-5`·`claude-sonnet-5` 의 정확 매칭 행을 넣지 않아, 현행 세대 Claude
@@ -1148,6 +1153,12 @@ read_when:
   IDE 전용), 그 결과 "세션 만료, 재로그인" 안내가 영구 표시됐다.
   → `updateAuthExpired`·antigravity catch 모두 **401 에서만** 만료로 판정.
   회귀 가드: `testLimitsAuthExpiredNotSetOn403`, `testAntigravityAuthExpiredSetOn401ButNotOn403`.
+  **Upstream diverges here (#502, synced 2026-12):** upstream refreshes the token and drops the stored
+  credential on a quota 403 that survives the project retry. The fork keeps refreshing on 401 only — a
+  403 here is the licence answer above, and wiping the credential for it forces a Keychain re-read for
+  nothing. `testQuota403AfterFallbackSurfacesWithoutTokenRefresh` replaces upstream's refresh-on-403
+  test (a refresh on 403 fails it, checked by injecting it). Re-check this on every upstream sync that
+  touches `AntigravityRateLimitsProvider.fetch`.
 - **만료 안내가 재시도 수단을 가리면 막다른 길이 된다.** `PopoverView` 는 `authExpired` 일 때
   갱신 행 **대신** 안내를 그린다. 플래그는 성공해야만 풀리는데 CLI 사용자는 성공할 수 없어,
   사용자가 스스로 빠져나올 방법이 없었다. 상태 플래그를 세울 땐 "이 상태에서 사용자가 할 수 있는
@@ -1275,6 +1286,34 @@ read_when:
   초록인데 #174 가 다시 산다. (#174)
 
 ## 표시·UI
+
+- **A platform control's intrinsic width can widen the whole popover column.** On macOS 27.2 the
+  popover's segmented tab bar is laid out at its intrinsic width (equal segments × the widest
+  label), not the proposed 332pt. Japanese tabs measured 386pt: the picker widened the column,
+  `PopoverView`'s fixed 360pt frame centred it, and after switching tabs every row (tab bar,
+  companion card, totals, footer) sat 27pt to the left with both edges clipped. English, Spanish,
+  French, German and Russian overflowed by 6–36pt; Korean and Portuguese shrank against the
+  leading edge instead (upstream #476 reports only that half). **Why it was missed:** the
+  rendering tests use Korean, where the bar is too narrow to overflow; CI runs macOS 15, which
+  still compresses segmented pickers; and the shift depends on layout timing (it reproduced in an
+  off-screen hosting window and after tab switches in the installed app, not in every on-screen
+  render), so screenshots alone gave false confidence. `.frame(width:)`, `.frame(maxWidth:)` and
+  `.buttonSizing(.fitted)` do not help: the control keeps its intrinsic width inside any frame, and
+  SwiftUI's segmented control always uses equal segments. `.buttonSizing(.flexible)` alone (#476)
+  fixes the narrow case but leaves Japanese at 386pt.
+  → `fitsPopoverColumn()` (macOS 26+: `.controlSize(.small)` + `.buttonSizing(.flexible)`) on the
+  tab bar and the Pokédex / catch-log switch. Small labels fit every language (Japanese 324pt).
+  Swept the other segmented pickers: Settings and Recap use `.fixedSize()` inside rows and fit.
+  **Regression guard:** `PopoverSegmentedPickerWidthTests` mounts Home, Collection, Settings and
+  Recap in all languages. On macOS 26+ it requires every segmented control's intrinsic width to
+  fit its frame and the two full-width pickers to fit and span the column; on every OS it
+  requires all segmented controls to stay inside the popover. The intrinsic check is the
+  deterministic one, because the frame only shows the overflow when layout adopts it. Removing
+  `.small` fails Japanese/English/Russian; removing the Collection call fails every language.
+  A new language whose tab labels exceed the column fails this test before it ships.
+  Compare the control's alignment rect, not its view frame: macOS 15 pads a segmented control's
+  frame by 2pt per side (x=12, width 336 for the 332pt column) while macOS 27 does not, so the
+  first version passed locally on 27.2 and failed every language on CI's macOS 15.
 
 - **Floating-pet features share one click route and one bubble reservation.** Agent activity (#457)
   and pet interactions (#466) both changed the controller, hosting callbacks and sprite composition.
@@ -1915,6 +1954,21 @@ read_when:
   fails when glyph bounds are replaced by the full observation. The real CollectionView
   interaction must still fail if the production region selection is disconnected, even after
   all retry attempts. No production UI behavior or CI gate is changed for this harness repair.
+
+- **Retrying a toggle is only safe when the screen settles between attempts.**
+  `testRegionChipFiltersMountedCollectionAndTogglesBack` kept failing on unrelated PRs (CI runs
+  `41991406830`, `42189590277`, `42297809746`, `42685395324`) while `main` passed. The chip
+  runs its selection inside `withAnimation`, and the offscreen CI window did not finish that
+  0.15 s fade within the 1 s attempt window: the saved `dex-region-failed.png` shows one card
+  with Maple and `#152` cross-faded. The bounded retry from the entry above then pressed the
+  chip again, which toggles the selection back, so the five attempts alternated between two
+  states and none of them rendered completely. The local gate could not catch it because
+  animations tick normally on a developer display. `host(_:_:)` now clears the transaction
+  animation for the hosted `CollectionView`, so each press renders its final state on the next
+  update. Stretching the chip animation to 30 s reproduces the CI failure locally without this
+  change (five clicks, both phases stuck) and passes with it (one click per phase). The class
+  sweep found the other native-click harnesses do not retry a toggling control, and none of
+  them failed in those runs, so they are unchanged. Production animation is untouched.
 
 - **Use unambiguous fixture words for exact OCR navigation assertions.**
   `DexBackNavigationTests.testBackFromDetailReturnsTheLogToWhereItWas` failed in CI run
